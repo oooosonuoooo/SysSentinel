@@ -1,0 +1,455 @@
+#!/usr/bin/env bash
+set -e
+
+echo "[1/5] Stopping and disabling any old watchdog services..."
+systemctl --user stop watchdog.service 2>/dev/null || true
+systemctl --user disable watchdog.service 2>/dev/null || true
+sudo systemctl stop cpu-watchdog.service ram-watchdog.service 2>/dev/null || true
+sudo systemctl disable cpu-watchdog.service ram-watchdog.service 2>/dev/null || true
+
+echo "[2/5] Killing stray watchdog processes..."
+pkill -f 'watchdog_gui.py' 2>/dev/null || true
+pkill -f 'watchdog_guard.py' 2>/dev/null || true
+
+echo "[3/5] Installing/upgrading required packages..."
+sudo apt update
+sudo apt install -y python3-pip python3-gi xdotool libnotify-bin gir1.2-ayatanaappindicator3-0.1 libayatana-appindicator3-1
+python3 -m pip install --user --upgrade psutil pystray pillow platformdirs notifypy
+
+echo "[4/5] Deploying the new Watchdog Guard app..."
+mkdir -p "$HOME/.local/bin"
+mkdir -p "$HOME/.config/WatchdogGuard"
+mkdir -p "$HOME/.local/state/WatchdogGuard"
+
+cat > "$HOME/.local/bin/watchdog_guard.py" <<'PYCODE'
+#!/usr/bin/env python3
+"""
+Watchdog Guard – a cross-platform CPU and memory watchdog
+
+This program monitors overall system CPU and RAM usage and politely closes
+misbehaving background processes when resource thresholds are repeatedly
+exceeded. A system tray icon allows you to pause protection, adjust
+thresholds, add applications to the safe list, view status and exit.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Iterable, Optional
+
+import psutil  # type: ignore
+from PIL import Image, ImageDraw  # type: ignore
+import pystray  # type: ignore
+from platformdirs import user_config_path, user_state_path  # type: ignore
+
+try:
+    from notifypy import Notify  # type: ignore
+    _HAS_NOTIFYPY = True
+except Exception:
+    _HAS_NOTIFYPY = False
+
+APP_NAME = "Watchdog Guard"
+CONFIG_DIR = user_config_path(APP_NAME)
+STATE_DIR = user_state_path(APP_NAME)
+CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+SETTINGS_FILE = CONFIG_DIR / "settings.json"
+LOG_FILE = STATE_DIR / "watchdog.log"
+LOCK_FILE = STATE_DIR / "watchdog.lock"
+
+DEFAULT_SETTINGS = {
+    "active": True,
+    "cpu_limit": 90,
+    "ram_limit": 92,
+    "cpu_strikes_required": 6,
+    "ram_strikes_required": 4,
+    "check_interval": 5,
+    "min_process_age": 180,
+    "safe_list": [
+        "systemd", "xorg", "xwayland", "gnome", "wayland", "xfce",
+        "plasma", "kde", "dbus", "pulseaudio", "pipewire", "wireplumber",
+        "bash", "zsh", "fish", "python", "watchdog_guard", "pystray",
+        "xdotool", "sudo", "su", "systemctl", "journalctl", "apt",
+        "apt-get", "dpkg", "snap", "flatpak", "firefox", "chrome",
+        "chromium", "brave", "code", "cursor", "gnome-terminal",
+        "xfce4-terminal", "konsole", "terminator",
+    ],
+}
+
+settings: dict[str, object] = DEFAULT_SETTINGS.copy()
+running = True
+cpu_strikes = 0
+ram_strikes = 0
+icon_ref: Optional[pystray.Icon] = None
+
+def _log(msg: str) -> None:
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+    except Exception:
+        pass
+
+def _notify(title: str, message: str) -> None:
+    _log(f"Notify: {title} – {message}")
+    if _HAS_NOTIFYPY:
+        try:
+            notification = Notify()
+            notification.title = title
+            notification.message = message
+            notification.send()
+            return
+        except Exception as exc:
+            _log(f"notifypy failed: {exc}")
+    if sys.platform.startswith("linux"):
+        try:
+            env = os.environ.copy()
+            env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{os.getuid()}/bus")
+            import subprocess
+            subprocess.Popen([
+                "notify-send", APP_NAME, message, "-i", "utilities-system-monitor"
+            ], env=env)
+        except Exception as exc:
+            _log(f"notify-send fallback failed: {exc}")
+
+def load_settings() -> None:
+    global settings
+    try:
+        if SETTINGS_FILE.exists():
+            with SETTINGS_FILE.open("r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+            merged = DEFAULT_SETTINGS.copy()
+            for key, value in saved.items():
+                if key == "safe_list" and isinstance(value, list):
+                    merged[key] = [str(item).lower() for item in value]
+                else:
+                    merged[key] = value
+            settings = merged
+        else:
+            save_settings()
+    except Exception as exc:
+        _log(f"Failed to load settings: {exc}")
+        settings = DEFAULT_SETTINGS.copy()
+
+def save_settings() -> None:
+    try:
+        with SETTINGS_FILE.open("w", encoding="utf-8") as fh:
+            json.dump(settings, fh, indent=2)
+    except Exception as exc:
+        _log(f"Failed to save settings: {exc}")
+
+def get_total_cpu_usage() -> float:
+    return psutil.cpu_percent(interval=1.0)
+
+def get_total_ram_usage() -> float:
+    vm = psutil.virtual_memory()
+    return vm.percent
+
+def get_foreground_pid() -> Optional[int]:
+    try:
+        if sys.platform.startswith("win"):
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            GetForegroundWindow = user32.GetForegroundWindow
+            GetForegroundWindow.restype = ctypes.c_void_p
+            hwnd = GetForegroundWindow()
+            if not hwnd:
+                return None
+            pid = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))  # type: ignore[arg-type]
+            return int(pid.value)
+        elif sys.platform.startswith("linux"):
+            import subprocess as sp
+            win = sp.check_output(["xdotool", "getactivewindow"], text=True).strip()
+            pid_str = sp.check_output(["xdotool", "getwindowpid", win], text=True).strip()
+            return int(pid_str)
+    except Exception as exc:
+        _log(f"Foreground PID detection failed: {exc}")
+        return None
+    return None
+
+def get_child_pids(pid: int) -> set[int]:
+    protected: set[int] = {pid}
+    try:
+        proc = psutil.Process(pid)
+        children = proc.children(recursive=True)
+        for child in children:
+            protected.add(child.pid)
+    except Exception:
+        pass
+    return protected
+
+def iter_processes_sorted(sort_key: str) -> Iterable[psutil.Process]:
+    procs = []
+    for proc in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent', 'create_time', 'cmdline']):
+        try:
+            procs.append(proc)
+        except Exception:
+            pass
+    if sort_key == 'cpu':
+        procs.sort(key=lambda p: p.info.get('cpu_percent', 0.0), reverse=True)
+    elif sort_key == 'mem':
+        procs.sort(key=lambda p: p.info.get('memory_percent', 0.0), reverse=True)
+    return procs
+
+def is_safe_process(proc: psutil.Process, protected_pids: set[int], foreground_name: Optional[str]) -> bool:
+    pid = proc.pid
+    name = proc.info.get('name', '') or ''
+    cmd = ' '.join(proc.info.get('cmdline', []) or [])
+    text = (name + ' ' + cmd).lower()
+    if pid == os.getpid() or pid == os.getppid():
+        return True
+    if pid in protected_pids:
+        return True
+    if foreground_name and name.lower() == foreground_name:
+        return True
+    try:
+        age = time.time() - proc.create_time()
+        if age < float(settings.get('min_process_age', 180)):
+            return True
+    except Exception:
+        pass
+    for safe in settings.get('safe_list', []):
+        if isinstance(safe, str) and safe.lower() in text:
+            return True
+    return False
+
+def polite_kill(proc: psutil.Process, reason: str) -> None:
+    if not settings.get('active', True):
+        return
+    try:
+        proc.terminate()
+        _notify(APP_NAME, f"Politely asked '{proc.name()}' to close due to high {reason}.")
+        proc.wait(timeout=8)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return
+    except psutil.TimeoutExpired:
+        try:
+            proc.kill()
+            _notify(APP_NAME, f"Force closed '{proc.name()}' for high {reason}.")
+        except Exception:
+            pass
+    except Exception as exc:
+        _log(f"Kill failed for {proc.pid}: {exc}")
+
+def handle_high_usage(sort_key: str, reason: str) -> None:
+    if not settings.get('active', True):
+        return
+    fg_pid = get_foreground_pid()
+    protected_pids: set[int] = set()
+    fg_name: Optional[str] = None
+    if fg_pid:
+        protected_pids = get_child_pids(fg_pid)
+        try:
+            fg_name = psutil.Process(fg_pid).name().lower()
+        except Exception:
+            fg_name = None
+    for proc in iter_processes_sorted('cpu' if sort_key == 'cpu' else 'mem'):
+        try:
+            if is_safe_process(proc, protected_pids, fg_name):
+                continue
+            if sort_key == 'cpu' and proc.cpu_percent(interval=None) < 30.0:
+                continue
+            if sort_key == 'mem' and proc.memory_percent() < 10.0:
+                continue
+            polite_kill(proc, reason)
+            return
+        except Exception:
+            continue
+    _log(f"High {reason} detected but no unsafe background process was selected.")
+
+def monitor_loop() -> None:
+    global cpu_strikes, ram_strikes
+    interval = int(settings.get('check_interval', 5))
+    while running:
+        try:
+            if settings.get('active', True):
+                cpu_usage = get_total_cpu_usage()
+                ram_usage = get_total_ram_usage()
+                if cpu_usage >= float(settings.get('cpu_limit', 90)):
+                    cpu_strikes += 1
+                else:
+                    cpu_strikes = 0
+                if ram_usage >= float(settings.get('ram_limit', 92)):
+                    ram_strikes += 1
+                else:
+                    ram_strikes = 0
+                if ram_strikes >= int(settings.get('ram_strikes_required', 4)):
+                    handle_high_usage('mem', 'RAM')
+                    ram_strikes = 0
+                if cpu_strikes >= int(settings.get('cpu_strikes_required', 6)):
+                    handle_high_usage('cpu', 'CPU')
+                    cpu_strikes = 0
+            time.sleep(interval)
+        except Exception as exc:
+            _log(f"Monitor loop error: {exc}")
+            time.sleep(interval)
+
+def create_icon_image(active: bool) -> Image.Image:
+    colour = (40, 160, 70) if active else (190, 50, 50)
+    img = Image.new('RGB', (64, 64), colour)
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((14, 14, 50, 50), fill='white')
+    draw.rectangle((29, 8, 35, 56), fill=colour)
+    return img
+
+def toggle_protection(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+    settings['active'] = not settings.get('active', True)
+    save_settings()
+    icon.icon = create_icon_image(settings['active'])
+    if settings['active']:
+        _notify(APP_NAME, "Protection is now ON.")
+    else:
+        _notify(APP_NAME, "Protection is now PAUSED. Nothing will be closed.")
+
+def set_limits(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+    import tkinter as tk
+    from tkinter import simpledialog
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        cpu = simpledialog.askinteger(APP_NAME, "CPU trigger (%)", initialvalue=int(settings.get('cpu_limit', 90)), minvalue=50, maxvalue=100)
+        ram = simpledialog.askinteger(APP_NAME, "RAM trigger (%)", initialvalue=int(settings.get('ram_limit', 92)), minvalue=50, maxvalue=100)
+        age = simpledialog.askinteger(APP_NAME, "Do not close apps younger than (seconds)", initialvalue=int(settings.get('min_process_age', 180)), minvalue=30, maxvalue=3600)
+        if cpu:
+            settings['cpu_limit'] = int(cpu)
+        if ram:
+            settings['ram_limit'] = int(ram)
+        if age:
+            settings['min_process_age'] = int(age)
+        save_settings()
+        _notify(APP_NAME, f"Limits saved: CPU {settings['cpu_limit']}%, RAM {settings['ram_limit']}%.")
+    finally:
+        root.destroy()
+
+def add_safe_app(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+    import tkinter as tk
+    from tkinter import simpledialog
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        app = simpledialog.askstring(APP_NAME, "Process name/substring to NEVER close:")
+        if app:
+            app = app.strip().lower()
+            slist = settings.get('safe_list', [])
+            if isinstance(slist, list) and app not in slist:
+                slist.append(app)
+                settings['safe_list'] = slist
+                save_settings()
+                _notify(APP_NAME, f"Added '{app}' to safe list.")
+    finally:
+        root.destroy()
+
+def show_status(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+    import tkinter as tk
+    from tkinter import messagebox
+    root = tk.Tk()
+    root.withdraw()
+    msg = (
+        f"Protection: {'ON' if settings.get('active', True) else 'PAUSED'}\n"
+        f"CPU limit: {settings.get('cpu_limit', 90)}%\n"
+        f"RAM limit: {settings.get('ram_limit', 92)}%\n"
+        f"Min process age: {settings.get('min_process_age', 180)} seconds\n\n"
+        f"Log file: {LOG_FILE}\n"
+        f"Settings file: {SETTINGS_FILE}"
+    )
+    messagebox.showinfo(APP_NAME + " Status", msg)
+    root.destroy()
+
+def exit_app(icon: pystray.Icon, item: pystray.MenuItem) -> None:
+    global running
+    running = False
+    settings['active'] = False
+    save_settings()
+    _notify(APP_NAME, "Watchdog Guard stopped. Nothing will be closed now.")
+    icon.stop()
+    threading.Timer(0.5, lambda: sys.exit(0)).start()
+
+def main() -> None:
+    import fcntl
+    try:
+        lock_fd = LOCK_FILE.open('w')
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, AttributeError):
+        if LOCK_FILE.exists():
+            try:
+                pid = int(LOCK_FILE.read_text().strip())
+                if psutil.pid_exists(pid):
+                    _log("Another instance is already running. Exiting.")
+                    return
+            except Exception:
+                pass
+        LOCK_FILE.write_text(str(os.getpid()))
+    except BlockingIOError:
+        _log("Another instance is already running. Exiting.")
+        return
+
+    def handle_signal(signum: int, frame: Optional[object]) -> None:
+        global running
+        running = False
+        settings['active'] = False
+        save_settings()
+        _log(f"Received signal {signum}; exiting.")
+        if icon_ref:
+            icon_ref.stop()
+            
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, handle_signal)
+        except Exception:
+            pass
+
+    load_settings()
+    monitor_thread = threading.Thread(target=monitor_loop, daemon=True)
+    monitor_thread.start()
+    menu = pystray.Menu(
+        pystray.MenuItem(lambda item: "Protection: ON" if settings.get('active', True) else "Protection: PAUSED", toggle_protection),
+        pystray.MenuItem("Set CPU/RAM Limits", set_limits),
+        pystray.MenuItem("Add App to Safe List", add_safe_app),
+        pystray.MenuItem("Show Status", show_status),
+        pystray.MenuItem("Exit", exit_app),
+    )
+    icon = pystray.Icon(APP_NAME, create_icon_image(settings.get('active', True)), APP_NAME, menu)
+    global icon_ref
+    icon_ref = icon
+    _notify(APP_NAME, "Watchdog Guard started.")
+    icon.run()
+
+if __name__ == '__main__':
+    main()
+PYCODE
+
+chmod +x "$HOME/.local/bin/watchdog_guard.py"
+
+echo "[5/5] Creating and starting systemd service..."
+mkdir -p "$HOME/.config/systemd/user"
+cat > "$HOME/.config/systemd/user/watchdog_guard.service" <<'SERVICE'
+[Unit]
+Description=Watchdog Guard Tray App
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/watchdog_guard.py
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
+SERVICE
+
+systemctl --user daemon-reload
+systemctl --user enable --now watchdog_guard.service
+
+echo
+echo "Done! Watchdog Guard upgraded to the new cross-platform version."
+echo "A green or red shield icon should appear in your system tray shortly."
+echo "Right-click it to adjust thresholds, add safe apps, pause protection, or exit."
