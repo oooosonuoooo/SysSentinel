@@ -25,7 +25,8 @@ VENV_DIR="$HOME/.local/share/watchdog_guard_venv"
 mkdir -p "$VENV_DIR"
 python3 -m venv --system-site-packages "$VENV_DIR"
 "$VENV_DIR/bin/pip" install --upgrade pip --quiet
-"$VENV_DIR/bin/pip" install --upgrade psutil pystray pillow platformdirs notifypy --quiet
+"$VENV_DIR/bin/pip" install --upgrade psutil pystray pillow platformdirs "notify-py" --quiet || \
+    "$VENV_DIR/bin/pip" install --upgrade psutil pystray pillow platformdirs --quiet
 
 echo "[5/6] Deploying the Watchdog Guard app..."
 mkdir -p "$HOME/.local/bin"
