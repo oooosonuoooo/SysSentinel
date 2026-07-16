@@ -1,27 +1,39 @@
 #!/usr/bin/env bash
 set -e
 
-echo "[1/5] Stopping and disabling any old watchdog services..."
+echo "[1/6] Stopping and disabling any old watchdog services..."
+systemctl --user stop watchdog_guard.service 2>/dev/null || true
 systemctl --user stop watchdog.service 2>/dev/null || true
+systemctl --user disable watchdog_guard.service 2>/dev/null || true
 systemctl --user disable watchdog.service 2>/dev/null || true
 sudo systemctl stop cpu-watchdog.service ram-watchdog.service 2>/dev/null || true
 sudo systemctl disable cpu-watchdog.service ram-watchdog.service 2>/dev/null || true
 
-echo "[2/5] Killing stray watchdog processes..."
+echo "[2/6] Killing stray watchdog processes..."
 pkill -f 'watchdog_gui.py' 2>/dev/null || true
 pkill -f 'watchdog_guard.py' 2>/dev/null || true
+sleep 1
 
-echo "[3/5] Installing/upgrading required packages..."
-sudo apt update
-sudo apt install -y python3-pip python3-gi xdotool libnotify-bin gir1.2-ayatanaappindicator3-0.1 libayatana-appindicator3-1
-python3 -m pip install --user --upgrade psutil pystray pillow platformdirs notifypy
+echo "[3/6] Installing/upgrading required system packages..."
+sudo apt-get update -q
+sudo apt-get install -y python3 python3-venv python3-tk xdotool libnotify-bin \
+    gir1.2-ayatanaappindicator3-0.1 libayatana-appindicator3-1 \
+    python3-gi python3-gi-cairo gir1.2-gtk-3.0
 
-echo "[4/5] Deploying the new Watchdog Guard app..."
+echo "[4/6] Setting up Python venv and installing packages..."
+VENV_DIR="$HOME/.local/share/watchdog_guard_venv"
+mkdir -p "$VENV_DIR"
+python3 -m venv --system-site-packages "$VENV_DIR"
+"$VENV_DIR/bin/pip" install --upgrade pip --quiet
+"$VENV_DIR/bin/pip" install --upgrade psutil pystray pillow platformdirs notifypy --quiet
+
+echo "[5/6] Deploying the Watchdog Guard app..."
 mkdir -p "$HOME/.local/bin"
 mkdir -p "$HOME/.config/WatchdogGuard"
 mkdir -p "$HOME/.local/state/WatchdogGuard"
 
-cat > "$HOME/.local/bin/watchdog_guard.py" <<'PYCODE'
+# ── Main Python application ──────────────────────────────────────────────────
+cat > "$HOME/.local/bin/watchdog_guard.py" << 'PYCODE'
 #!/usr/bin/env python3
 """
 Watchdog Guard – a cross-platform CPU and memory watchdog
@@ -38,11 +50,55 @@ import ctypes
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Iterable, Optional
+
+# ── Ensure DISPLAY / XAUTHORITY are set before any Xlib / pystray import ────
+def _setup_x11_env() -> None:
+    """Detect and export X11 display variables when running inside systemd.
+
+    systemd user services do not inherit the graphical-session environment.
+    We try multiple strategies to resolve DISPLAY and XAUTHORITY so that
+    pystray (which uses Xlib under the hood) can connect to the running X
+    server.
+    """
+    if os.environ.get("DISPLAY"):
+        return  # Already set – nothing to do.
+
+    # Strategy 1: ask loginctl for the Display of the active X11 session
+    try:
+        out = subprocess.check_output(
+            ["loginctl", "show-session", "--value", "-p", "Display"],
+            text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        if out:
+            os.environ["DISPLAY"] = out
+    except Exception:
+        pass
+
+    # Strategy 2: fall back to :0.0 which is the most common default
+    if not os.environ.get("DISPLAY"):
+        os.environ.setdefault("DISPLAY", ":0.0")
+
+    # Strategy 3: locate .Xauthority
+    if not os.environ.get("XAUTHORITY"):
+        xauth = Path.home() / ".Xauthority"
+        if xauth.exists():
+            os.environ["XAUTHORITY"] = str(xauth)
+
+    # Strategy 4: ensure DBUS_SESSION_BUS_ADDRESS is set for notifications
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        uid = os.getuid()
+        bus_path = f"/run/user/{uid}/bus"
+        if Path(bus_path).exists():
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_path}"
+
+# Run BEFORE any pystray / Xlib import
+_setup_x11_env()
 
 import psutil  # type: ignore
 from PIL import Image, ImageDraw  # type: ignore
@@ -113,10 +169,10 @@ def _notify(title: str, message: str) -> None:
         try:
             env = os.environ.copy()
             env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{os.getuid()}/bus")
-            import subprocess
-            subprocess.Popen([
-                "notify-send", APP_NAME, message, "-i", "utilities-system-monitor"
-            ], env=env)
+            subprocess.Popen(
+                ["notify-send", APP_NAME, message, "-i", "utilities-system-monitor"],
+                env=env
+            )
         except Exception as exc:
             _log(f"notify-send fallback failed: {exc}")
 
@@ -166,9 +222,8 @@ def get_foreground_pid() -> Optional[int]:
             user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))  # type: ignore[arg-type]
             return int(pid.value)
         elif sys.platform.startswith("linux"):
-            import subprocess as sp
-            win = sp.check_output(["xdotool", "getactivewindow"], text=True).strip()
-            pid_str = sp.check_output(["xdotool", "getwindowpid", win], text=True).strip()
+            win = subprocess.check_output(["xdotool", "getactivewindow"], text=True).strip()
+            pid_str = subprocess.check_output(["xdotool", "getwindowpid", win], text=True).strip()
             return int(pid_str)
     except Exception as exc:
         _log(f"Foreground PID detection failed: {exc}")
@@ -303,7 +358,7 @@ def create_icon_image(active: bool) -> Image.Image:
 def toggle_protection(icon: pystray.Icon, item: pystray.MenuItem) -> None:
     settings['active'] = not settings.get('active', True)
     save_settings()
-    icon.icon = create_icon_image(settings['active'])
+    icon.icon = create_icon_image(bool(settings['active']))
     if settings['active']:
         _notify(APP_NAME, "Protection is now ON.")
     else:
@@ -377,6 +432,8 @@ def main() -> None:
     try:
         lock_fd = LOCK_FILE.open('w')
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fd.write(str(os.getpid()))
+        lock_fd.flush()
     except (OSError, AttributeError):
         if LOCK_FILE.exists():
             try:
@@ -399,7 +456,7 @@ def main() -> None:
         _log(f"Received signal {signum}; exiting.")
         if icon_ref:
             icon_ref.stop()
-            
+
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             signal.signal(sig, handle_signal)
@@ -407,6 +464,7 @@ def main() -> None:
             pass
 
     load_settings()
+    _log(f"Starting Watchdog Guard. DISPLAY={os.environ.get('DISPLAY', 'NOT SET')}")
     monitor_thread = threading.Thread(target=monitor_loop, daemon=True)
     monitor_thread.start()
     menu = pystray.Menu(
@@ -416,7 +474,7 @@ def main() -> None:
         pystray.MenuItem("Show Status", show_status),
         pystray.MenuItem("Exit", exit_app),
     )
-    icon = pystray.Icon(APP_NAME, create_icon_image(settings.get('active', True)), APP_NAME, menu)
+    icon = pystray.Icon(APP_NAME, create_icon_image(bool(settings.get('active', True))), APP_NAME, menu)
     global icon_ref
     icon_ref = icon
     _notify(APP_NAME, "Watchdog Guard started.")
@@ -428,28 +486,77 @@ PYCODE
 
 chmod +x "$HOME/.local/bin/watchdog_guard.py"
 
-echo "[5/5] Creating and starting systemd service..."
+# ── Wrapper launcher script ───────────────────────────────────────────────────
+# This wrapper is invoked by systemd and ensures DISPLAY / XAUTHORITY / DBUS
+# environment variables are always present before starting the Python app.
+cat > "$HOME/.local/bin/watchdog_guard_launcher.sh" << 'LAUNCHER'
+#!/usr/bin/env bash
+# Watchdog Guard launcher – propagates X11/DBUS environment for systemd.
+
+# Attempt to discover DISPLAY from loginctl if not already set
+if [ -z "$DISPLAY" ]; then
+    _display=$(loginctl show-session "$(loginctl --no-legend | awk '/active/ || /x11/ {print $1; exit}')" \
+        --value -p Display 2>/dev/null || true)
+    [ -n "$_display" ] && export DISPLAY="$_display"
+fi
+
+# Final fallback
+export DISPLAY="${DISPLAY:-:0.0}"
+
+# XAUTHORITY
+if [ -z "$XAUTHORITY" ] && [ -f "$HOME/.Xauthority" ]; then
+    export XAUTHORITY="$HOME/.Xauthority"
+fi
+
+# DBUS_SESSION_BUS_ADDRESS
+_uid=$(id -u)
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -S "/run/user/${_uid}/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${_uid}/bus"
+fi
+
+export PYTHONUNBUFFERED=1
+
+exec "$HOME/.local/share/watchdog_guard_venv/bin/python" \
+     "$HOME/.local/bin/watchdog_guard.py" "$@"
+LAUNCHER
+
+chmod +x "$HOME/.local/bin/watchdog_guard_launcher.sh"
+
+echo "[6/6] Creating and starting systemd service..."
 mkdir -p "$HOME/.config/systemd/user"
-cat > "$HOME/.config/systemd/user/watchdog_guard.service" <<'SERVICE'
+
+cat > "$HOME/.config/systemd/user/watchdog_guard.service" << 'SERVICE'
 [Unit]
-Description=Watchdog Guard Tray App
+Description=Watchdog Guard – Intelligent System Tray Resource Monitor
+Documentation=https://github.com/oooosonuoooo/SysSentinel
 After=graphical-session.target
+Wants=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/watchdog_guard.py
+ExecStart=%h/.local/bin/watchdog_guard_launcher.sh
 Restart=on-failure
-RestartSec=5
+RestartSec=10
+# Give the graphical session time to be fully up on boot
+ExecStartPre=/bin/sleep 5
+# Pass the current X11 / DBUS environment explicitly via systemd import
+# (populated by the XDG autostart / PAM session)
+PassEnvironment=DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR XAUTHORITY
 Environment=PYTHONUNBUFFERED=1
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 SERVICE
 
+# Export current X11 env into the systemd user manager so it is available now
+systemctl --user import-environment DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR 2>/dev/null || true
+
 systemctl --user daemon-reload
-systemctl --user enable --now watchdog_guard.service
+systemctl --user enable watchdog_guard.service
+systemctl --user restart watchdog_guard.service
 
 echo
-echo "Done! Watchdog Guard upgraded to the new cross-platform version."
-echo "A green or red shield icon should appear in your system tray shortly."
-echo "Right-click it to adjust thresholds, add safe apps, pause protection, or exit."
+echo "Done! Watchdog Guard deployed with X11 display fix."
+echo "Checking service status in 6 seconds..."
+sleep 6
+systemctl --user status watchdog_guard.service --no-pager -l
