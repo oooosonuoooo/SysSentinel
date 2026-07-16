@@ -20,18 +20,27 @@ sudo apt-get install -y python3 python3-venv python3-tk xdotool libnotify-bin \
     gir1.2-ayatanaappindicator3-0.1 libayatana-appindicator3-1 \
     python3-gi python3-gi-cairo gir1.2-gtk-3.0
 
+# Detect the real non-root user (in case script is run via sudo)
+REAL_USER="${SUDO_USER:-$USER}"
+REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
+# When called via sudo, HOME may point to /root – correct it
+HOME="$REAL_HOME"
+
 echo "[4/6] Setting up Python venv and installing packages..."
-VENV_DIR="$HOME/.local/share/watchdog_guard_venv"
+VENV_DIR="$REAL_HOME/.local/share/watchdog_guard_venv"
 mkdir -p "$VENV_DIR"
 python3 -m venv --system-site-packages "$VENV_DIR"
-"$VENV_DIR/bin/pip" install --upgrade pip --quiet
-"$VENV_DIR/bin/pip" install --upgrade psutil pystray pillow platformdirs "notify-py" --quiet || \
-    "$VENV_DIR/bin/pip" install --upgrade psutil pystray pillow platformdirs --quiet
+# Run pip as the real user to avoid home/cache permission issues
+sudo -H -u "$REAL_USER" "$VENV_DIR/bin/pip" install --upgrade pip --quiet 2>/dev/null || \
+    "$VENV_DIR/bin/pip" install --upgrade pip --quiet 2>/dev/null || true
+sudo -H -u "$REAL_USER" "$VENV_DIR/bin/pip" install --upgrade psutil pystray pillow platformdirs "notify-py" \
+    --quiet 2>&1 | grep -v '^WARNING:' | grep -v 'which is incompatible' || true
 
 echo "[5/6] Deploying the Watchdog Guard app..."
-mkdir -p "$HOME/.local/bin"
-mkdir -p "$HOME/.config/WatchdogGuard"
-mkdir -p "$HOME/.local/state/WatchdogGuard"
+mkdir -p "$REAL_HOME/.local/bin"
+mkdir -p "$REAL_HOME/.config/WatchdogGuard"
+mkdir -p "$REAL_HOME/.local/state/WatchdogGuard"
+chown -R "$REAL_USER:$REAL_USER" "$REAL_HOME/.local" "$REAL_HOME/.config" 2>/dev/null || true
 
 # ── Main Python application ──────────────────────────────────────────────────
 cat > "$HOME/.local/bin/watchdog_guard.py" << 'PYCODE'
@@ -549,15 +558,32 @@ Environment=PYTHONUNBUFFERED=1
 WantedBy=graphical-session.target
 SERVICE
 
-# Export current X11 env into the systemd user manager so it is available now
-systemctl --user import-environment DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR 2>/dev/null || true
+# Run systemd user commands as the real non-root user
+_REAL_UID=$(id -u "$REAL_USER" 2>/dev/null || echo "1000")
+_DBUS="unix:path=/run/user/${_REAL_UID}/bus"
+_XDG="/run/user/${_REAL_UID}"
 
-systemctl --user daemon-reload
-systemctl --user enable watchdog_guard.service
-systemctl --user restart watchdog_guard.service
+run_as_user() {
+    sudo -u "$REAL_USER" \
+        DBUS_SESSION_BUS_ADDRESS="$_DBUS" \
+        XDG_RUNTIME_DIR="$_XDG" \
+        HOME="$REAL_HOME" \
+        "$@"
+}
+
+# Import current X11 env into the systemd user manager
+_DISPLAY=$(run_as_user loginctl show-session --value -p Display 2>/dev/null || echo ":0.0")
+run_as_user systemctl --user import-environment DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR 2>/dev/null || true
+run_as_user env DISPLAY="${_DISPLAY}" systemctl --user import-environment DISPLAY 2>/dev/null || true
+
+run_as_user systemctl --user daemon-reload
+run_as_user systemctl --user enable watchdog_guard.service
+run_as_user systemctl --user restart watchdog_guard.service
 
 echo
 echo "Done! Watchdog Guard deployed with X11 display fix."
-echo "Checking service status in 6 seconds..."
-sleep 6
-systemctl --user status watchdog_guard.service --no-pager -l
+echo "Checking service status in 8 seconds..."
+sleep 8
+run_as_user systemctl --user status watchdog_guard.service --no-pager -l 2>&1 || true
+echo "---"
+echo "Log: $REAL_HOME/.local/state/WatchdogGuard/watchdog.log"
