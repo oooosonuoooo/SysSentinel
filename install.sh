@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -e
+set -Eeuo pipefail
 
 echo "[1/6] Stopping and disabling any old watchdog services..."
 systemctl --user stop watchdog_guard.service 2>/dev/null || true
@@ -26,15 +26,37 @@ REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
 # When called via sudo, HOME may point to /root – correct it
 HOME="$REAL_HOME"
 
+if [ -z "$REAL_HOME" ]; then
+    echo "Could not resolve the home directory for user '$REAL_USER'." >&2
+    exit 1
+fi
+
+run_as_real_user() {
+    if [ "$(id -u)" -eq 0 ] && [ "$REAL_USER" != "root" ]; then
+        sudo -H -u "$REAL_USER" env HOME="$REAL_HOME" "$@"
+    else
+        env HOME="$REAL_HOME" "$@"
+    fi
+}
+
 echo "[4/6] Setting up Python venv and installing packages..."
 VENV_DIR="$REAL_HOME/.local/share/watchdog_guard_venv"
 mkdir -p "$VENV_DIR"
-python3 -m venv --system-site-packages "$VENV_DIR"
-# Run pip as the real user to avoid home/cache permission issues
-sudo -H -u "$REAL_USER" "$VENV_DIR/bin/pip" install --upgrade pip --quiet 2>/dev/null || \
-    "$VENV_DIR/bin/pip" install --upgrade pip --quiet 2>/dev/null || true
-sudo -H -u "$REAL_USER" "$VENV_DIR/bin/pip" install --upgrade psutil pystray pillow platformdirs "notify-py" \
-    --quiet 2>&1 | grep -v '^WARNING:' | grep -v 'which is incompatible' || true
+# A sudo-created venv is root-owned, so repair ownership before running pip.
+if [ "$(id -u)" -eq 0 ] && [ "$REAL_USER" != "root" ]; then
+    chown -R "$REAL_USER:$REAL_USER" "$VENV_DIR"
+elif [ -d "$VENV_DIR" ] && [ ! -w "$VENV_DIR" ]; then
+    sudo chown -R "$REAL_USER:$REAL_USER" "$VENV_DIR"
+fi
+run_as_real_user python3 -m venv --system-site-packages "$VENV_DIR"
+
+# Do not hide dependency failures: a missing pystray leaves the service in a
+# restart loop and makes the installation look successful when it is not.
+run_as_real_user "$VENV_DIR/bin/python" -m pip install --upgrade pip --quiet
+run_as_real_user "$VENV_DIR/bin/python" -m pip install --upgrade \
+    psutil pystray pillow platformdirs "notify-py" --quiet
+run_as_real_user "$VENV_DIR/bin/python" -c \
+    'import notifypy, PIL, platformdirs, psutil, pystray'
 
 echo "[5/6] Deploying the Watchdog Guard app..."
 mkdir -p "$REAL_HOME/.local/bin"
@@ -253,12 +275,26 @@ def get_child_pids(pid: int) -> set[int]:
 
 def iter_processes_sorted(sort_key: str) -> Iterable[psutil.Process]:
     procs = []
-    for proc in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent', 'create_time', 'cmdline']):
+    for proc in psutil.process_iter(['pid', 'name', 'memory_percent', 'create_time', 'cmdline']):
         try:
             procs.append(proc)
         except Exception:
             pass
     if sort_key == 'cpu':
+        # psutil's first cpu_percent(None) call only primes its counter. Take
+        # a short second sample so sorting and candidate selection use real
+        # per-process CPU values instead of an all-zero first reading.
+        for proc in procs:
+            try:
+                proc.cpu_percent(interval=None)
+            except Exception:
+                pass
+        time.sleep(0.1)
+        for proc in procs:
+            try:
+                proc.info['cpu_percent'] = proc.cpu_percent(interval=None)
+            except Exception:
+                proc.info['cpu_percent'] = 0.0
         procs.sort(key=lambda p: p.info.get('cpu_percent', 0.0), reverse=True)
     elif sort_key == 'mem':
         procs.sort(key=lambda p: p.info.get('memory_percent', 0.0), reverse=True)
@@ -320,7 +356,7 @@ def handle_high_usage(sort_key: str, reason: str) -> None:
         try:
             if is_safe_process(proc, protected_pids, fg_name):
                 continue
-            if sort_key == 'cpu' and proc.cpu_percent(interval=None) < 30.0:
+            if sort_key == 'cpu' and proc.info.get('cpu_percent', 0.0) < 30.0:
                 continue
             if sort_key == 'mem' and proc.memory_percent() < 10.0:
                 continue
